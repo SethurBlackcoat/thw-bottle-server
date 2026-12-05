@@ -12,7 +12,9 @@
 </header>
 
 <div class="tasks_unit" style="align-items: center; margin-top: 10px;">
-    % task_state = "task_inactive" if not task["Active"] else "task_overdue" if today >= task["OverdueDate"] else "task_due" if today >= task["DueDate"] else "task_notify" if today >= task["NotifyDate"] else "task_done"
+    % recurring = task["RepeatOffset"] is not None
+    % completed = not recurring and task["LastCompletionDate"] is not None
+    % task_state = "task_inactive" if not task["Active"] else "task_done" if completed else "task_overdue" if today >= task["OverdueDate"] else "task_due" if today >= task["DueDate"] else "task_notify" if today >= task["NotifyDate"] else "task_done"
     <div class="tasks_item shrink_aware" onclick="window.location.href='/maintenance/unit/{{unit}}/task/{{id}}/edit'">
         <div class="tasks_element {{task_state}}">
             <div>
@@ -23,7 +25,7 @@
         <div class="tasks_element {{task_state}}">
             <div>
                 <div class="table_centered date_header">
-                    Fällig am
+                    {{"⟳" if recurring else "⇥"}} Fällig am
                 </div>
                 <div class="table_centered date">
                     {{task["DueDate"].strftime("%d.%m.%Y")}}
@@ -40,7 +42,24 @@
                 </div>
             </div>
         </div>
-        <div class="tasks_element {{task_state}}" onclick="event.stopPropagation()">
+        % if recurring or completed:
+        <div class="tasks_element {{task_state}}">
+            <div>
+                <div class="table_centered date_header">
+                    {{"Zuletzt erledigt" if not completed else "Erledigt am"}}
+                </div>
+                <div class="table_centered date">
+                    {{task["LastCompletionDate"].strftime("%d.%m.%Y") if task["LastCompletionDate"] is not None else "​"}}
+                </div>
+            </div>
+        </div>
+        % end
+        <div class="tasks_element {{task_state}} onclick="event.stopPropagation()" style="min-width: 150px;">
+        % if completed:
+            <div style="width: 100%; text-align: center; font-size: xxx-large;">
+                ✓
+            </div>
+        % else:
             <div>
                 <form action="/maintenance/unit/{{unit}}/task/{{id}}/done" method="post">
                     <div class="table_centered">
@@ -51,6 +70,7 @@
                     </div>
                 </form>
             </div>
+        % end
         </div>
     </div>
 </div>
