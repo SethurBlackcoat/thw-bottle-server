@@ -8,6 +8,7 @@ from functools import wraps
 from typing import Callable
 from simplejson.errors import JSONDecodeError
 from threading import Lock
+from enum import Enum
 import requests
 
 config = load_config(__name__)
@@ -16,6 +17,10 @@ db : Connection
 db_lock : Lock
 receiver_cache : dict[str, str]
 use_notify : bool
+
+class NotifyType(Enum):
+    DUE = 1,
+    COMPLETED = 2
 
 def require_auth(redirect_location : str) -> Callable[[Callable[[str], str]], Callable[[], str]]:
     def auth_decorator(fn : Callable[[str], str]) -> Callable[[], str]:
@@ -121,15 +126,21 @@ def build_receiver_cache() -> bool:
         receiver_cache = None
         return False
 
-def notify_for_task(task : Row) -> bool:
+def notify_for_task(task : Row, type : NotifyType) -> bool:
     receiver = get_notify_receiver(task["Unit"])
     if not receiver["ID"]:
         return False
     
     payload = config["notify"]["json"].copy()
-    payload["News"]["title"] = f"Erinnerung: \"{task['Name']}\" ist bald fällig"
-    payload["News"]["text"] = (f"""Aufgabe: {task["Name"]}\n{f"Beschreibung: {task['Description']}" if task["Description"] else ""}\nFälligkeit: {task["DueDate"]}\n"""
-                               f"""Anzeige auf Monitor: {"Ja" if task["NotifyShow"] else "Nein"}""")
+    if type is NotifyType.DUE:
+        payload["News"]["title"] = f"Erinnerung: \"{task['Name']}\" ist bald fällig"
+        payload["News"]["text"] = (f"""Aufgabe: {task["Name"]}\n{f"Beschreibung: {task['Description']}" if task["Description"] else ""}\nFälligkeit: {task["DueDate"]}\n"""
+                                   f"""Anzeige auf Monitor: {"Ja" if task["NotifyShow"] else "Nein"}""")
+    else:
+        payload["News"]["title"] = f"\"{task['Name']}\" wurde erledigt"
+        payload["News"]["text"] = (f"""Aufgabe: {task["Name"]}\n{f"Beschreibung: {task['Description']}" if task["Description"] else ""}\nFälligkeit: {task["DueDate"]}\n"""
+                                   f"""Anzeige auf Monitor: {"Ja" if task["NotifyShow"] else "Nein"}""")
+    
     payload["News"]["user_cluster_relation"] = [receiver["ID"]]
     payload["News"]["ts_archive"] = int((datetime.today() + relativedelta(days=config["notify"]["archiveAfter"])).timestamp())
     
@@ -161,7 +172,7 @@ def overview(concise = False, embed = False) -> str:
     due_tasks : dict[str, list[Row]] = {}
     with db_lock:
         for unit in config["units"]:
-            due_tasks[unit] = db.execute(f"SELECT Id, Active, Name, Description, DueDate, NotifyDate, OverdueDate FROM Tasks WHERE Active = 1 AND Unit = ? {'AND (date() >= DueDate OR (NotifyShow = 1 AND date() >= NotifyDate))' if concise else ''} ORDER BY DueDate ASC", (unit,)).fetchall()
+            due_tasks[unit] = db.execute(f"SELECT Id, Active, Name, Description, DueDate, NotifyDate, OverdueDate, RepeatOffset, LastCompletionDate FROM Tasks WHERE Active = 1 AND Unit = ? {'AND (date() >= DueDate OR (NotifyShow = 1 AND date() >= NotifyDate)) AND (RepeatOffset IS NOT NULL OR LastCompletionDate IS NULL)' if concise else ''} ORDER BY DueDate ASC", (unit,)).fetchall()
 
     return template("templates/maintenance/overview.tpl", tasks=due_tasks, concise=concise, embed=embed, refresh=config["refreshEmbed"] * 60 * 1000)
 
@@ -192,7 +203,7 @@ def overview_concise_embed() -> str:
 @validate_unit
 def show_unit(unit : str) -> str:
     with db_lock:
-        unit_tasks = db.execute("SELECT Id, Active, Name, Description, DueDate, NotifyDate, OverdueDate, NotifyShow, NotifyMessage FROM Tasks WHERE Unit = ? ORDER BY Active DESC, DueDate ASC", (unit,))
+        unit_tasks = db.execute("SELECT Id, Active, Name, Description, DueDate, NotifyDate, OverdueDate, NotifyShow, NotifyMessage, RepeatOffset, LastCompletionDate FROM Tasks WHERE Unit = ? ORDER BY Active DESC, DueDate ASC", (unit,)).fetchall()
     response.set_cookie("return-to", f"/maintenance/unit/{unit}", path="/maintenance", samesite="lax")
     return template("templates/maintenance/unit.tpl", unit=unit, tasks=unit_tasks)
 
@@ -207,8 +218,9 @@ def create_task(unit : str) -> str:
 @catch_forms_exceptions
 @require_auth(redirect_location="/maintenance/unit/{unit}/new")
 def save_created_task(unit : str) -> str:
+    recurring = request.forms.Recurring != "0"
     due_date : date = date.fromisoformat(request.forms.DueDate)
-    repeat_offset : str = f"{request.forms.RepeatValue} {request.forms.RepeatUnit}"
+    repeat_offset : str = f"{request.forms.RepeatValue} {request.forms.RepeatUnit}" if recurring else None
     notify_offset : str = f"{request.forms.NotifyValue} {request.forms.NotifyUnit}"
     overdue_offset : str = f"{request.forms.OverdueValue} {request.forms.OverdueUnit}"
     with db_lock:
@@ -222,7 +234,7 @@ def save_created_task(unit : str) -> str:
 @validate_unit
 def view_task(unit : str, task : int) -> str:
     with db_lock:
-        row = db.execute("SELECT Active, Name, Description, DueDate, OverdueDate, NotifyDate FROM Tasks WHERE Id = ?", (task,)).fetchone()
+        row = db.execute("SELECT Active, Name, Description, DueDate, OverdueDate, NotifyDate, RepeatOffset, LastCompletionDate FROM Tasks WHERE Id = ?", (task,)).fetchone()
     response.set_cookie("return-to", f"/maintenance/unit/{unit}/task/{task}/view", path="/maintenance", samesite="lax")
     return template("templates/maintenance/view_task.tpl", unit=unit, id=task, task=row, notify_receiver=get_notify_receiver(unit)["Name"]) 
 
@@ -232,20 +244,23 @@ def view_task(unit : str, task : int) -> str:
 def edit_task(unit : str, task : int) -> str:
     with db_lock:
         row = db.execute("SELECT Active, Name, Description, DueDate, NotifyDate, OverdueDate, RepeatOffset, NotifyOffset, OverdueOffset, NotifyShow, NotifyMessage FROM Tasks WHERE Id = ?", (task,)).fetchone()
-    return template("templates/maintenance/edit_task.tpl", unit=unit, task=task, row=row, notify_receiver=get_notify_receiver(unit)["Name"]) 
+    return template("templates/maintenance/edit_task.tpl", unit=unit, id=task, task=row, notify_receiver=get_notify_receiver(unit)["Name"]) 
 
 @route("/maintenance/unit/<unit>/task/<task:int>/edit", method="POST")
 @validate_unit
 @catch_forms_exceptions
 @require_auth(redirect_location="/maintenance/unit/{unit}/task/{task}/edit")
 def save_edited_task(unit : str, task : int) -> str:
+    recurring = request.forms.Recurring != "0"
     dueDate = date.fromisoformat(request.forms.DueDate)
-    repeat_offset : str = f"{request.forms.RepeatValue} {request.forms.RepeatUnit}"
+    repeat_offset : str = f"{request.forms.RepeatValue} {request.forms.RepeatUnit}" if recurring else None
     notify_offset : str = f"{request.forms.NotifyValue} {request.forms.NotifyUnit}"
     overdue_offset : str = f"{request.forms.OverdueValue} {request.forms.OverdueUnit}"
     with db_lock:
         db.execute("UPDATE Tasks SET Active = :active, Name = :name, Description = :description, DueDate = :dueDate, NotifyDate = :notifyDate, OverdueDate = :overdueDate, RepeatOffset = :repeatOffset, NotifyOffset = :notifyOffset, OverdueOffset = :overdueOffset, NotifyShow = :notifyShow, NotifyMessage = :notifyMessage, MessageSent = :messageSent WHERE Id = :id", 
                 {"id": task, "active": "TaskActive" in request.forms, "name": request.forms.Name, "description": request.forms.Description, "dueDate": dueDate, "notifyDate": dueDate - parse_relativedelta(notify_offset), "overdueDate": dueDate + parse_relativedelta(overdue_offset), "repeatOffset": repeat_offset, "notifyOffset": notify_offset, "overdueOffset": overdue_offset, "notifyShow": "NotifyShow" in request.forms, "notifyMessage": "NotifyMessage" in request.forms, "messageSent": 0})
+        if not recurring:
+            db.execute("UPDATE Tasks SET LastCompletionDate = :lastCompletionDate WHERE ID = :id", {"id": task, "lastCompletionDate": None}) 
     response.status = 303
     response.set_header("Location", "/maintenance")
     return "Edit successful, redirecting..."
@@ -255,10 +270,21 @@ def save_edited_task(unit : str, task : int) -> str:
 @catch_forms_exceptions
 def mark_task_done(unit : str, task : int) -> str:
     with db_lock:
-        row = db.execute("SELECT RepeatOffset, NotifyOffset, OverdueOffset FROM Tasks WHERE Id = ?", (task,)).fetchone()
-        new_due_date = date.fromisoformat(request.forms.DoneDate) + parse_relativedelta(row["RepeatOffset"])
-        db.execute("UPDATE Tasks SET DueDate = :dueDate, NotifyDate = :notifyDate, OverdueDate = :overdueDate, MessageSent = :messageSent WHERE Id = :id", 
-                {"id": task, "dueDate": new_due_date, "notifyDate": new_due_date - parse_relativedelta(row["NotifyOffset"]), "overdueDate": new_due_date + parse_relativedelta(row["OverdueOffset"]), "messageSent": 0})
+        row = db.execute("SELECT Id, Unit, Name, Description, DueDate, RepeatOffset, NotifyOffset, OverdueOffset, NotifyShow FROM Tasks WHERE Id = ?", (task,)).fetchone()
+        done_date = date.fromisoformat(request.forms.DoneDate)
+        if row["RepeatOffset"] is not None:
+            new_due_date = done_date + parse_relativedelta(row["RepeatOffset"])
+            db.execute("UPDATE Tasks SET DueDate = :dueDate, NotifyDate = :notifyDate, OverdueDate = :overdueDate, MessageSent = :messageSent, LastCompletionDate = :LastCompletionDate WHERE Id = :id", 
+                {"id": task, "dueDate": new_due_date, "notifyDate": new_due_date - parse_relativedelta(row["NotifyOffset"]), "overdueDate": new_due_date + parse_relativedelta(row["OverdueOffset"]), "messageSent": 0, "LastCompletionDate" : done_date})
+        else:
+            db.execute("UPDATE Tasks SET NotifyDate = :notifyDate, MessageSent = :messageSent, LastCompletionDate = :LastCompletionDate WHERE Id = :id", 
+                {"id": task, "notifyDate": date.today() + relativedelta(days=config["onetime"]["deleteDelay"]), "messageSent": 0, "LastCompletionDate" : done_date})
+            if config["onetime"]["notifyOnCompletion"]:
+                try:
+                    notify_for_task(row, NotifyType.COMPLETED)
+                except Exception as error:
+                    log.error(f"Failed to notify for task {row['Id']} ({row['Name']}): " + str(type(error)) + " - " + str(error))
+                
     response.status = 303
     response.set_header("Location", f"/maintenance/unit/{unit}")
     return "Complete successful, redirecting..."
@@ -298,12 +324,16 @@ def cron_notify() -> str:
         rows = db.execute("SELECT Id, Unit, Name, Description, DueDate, NotifyShow FROM Tasks WHERE Active = 1 AND NotifyMessage = 1 AND MessageSent = 0 AND date() >= NotifyDate").fetchall()
         for row in rows:
             try:
-                if notify_for_task(row):
+                if notify_for_task(row, NotifyType.DUE):
                     db.execute("UPDATE Tasks SET MessageSent = 1 WHERE Id = ?", (row["Id"],))
                 else:
                     log.error(f"Failed to notify for task {row['Id']} ({row['Name']}): No or invalid receiver configured for unit {row['Unit']}")
             except Exception as error:
                 log.error(f"Failed to notify for task {row['Id']} ({row['Name']}): " + str(type(error)) + " - " + str(error))
+
+        if config["onetime"]["autoDelete"]:
+            rowcount = db.execute("DELETE FROM Tasks WHERE RepeatOffset IS NULL AND LastCompletionDate IS NOT NULL AND date() >= NotifyDate").rowcount
+            log.info(f"Deleted {rowcount} expired completed Tasks")
 
     return "Ok"
 

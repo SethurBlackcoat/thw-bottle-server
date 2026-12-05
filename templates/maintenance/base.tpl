@@ -21,6 +21,7 @@
                 cursor: default;
                 min-width: 20vw;
                 max-width: 60vw;
+                min-height: 95px;
                 word-break: break-word;
             }
             .tasks_element {

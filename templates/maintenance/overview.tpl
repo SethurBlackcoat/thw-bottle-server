@@ -35,7 +35,9 @@
     <%
         for task in tasks[unit]:
         id = task["Id"]
-        task_state = "task_inactive" if not task["Active"] else "task_overdue" if today >= task["OverdueDate"] else "task_due" if today >= task["DueDate"] else "task_notify" if today >= task["NotifyDate"] else "task_done"
+        recurring = task["RepeatOffset"] is not None
+        completed = not recurring and task["LastCompletionDate"] is not None
+        task_state = "task_inactive" if not task["Active"] else "task_done" if completed else "task_overdue" if today >= task["OverdueDate"] else "task_due" if today >= task["DueDate"] else "task_notify" if today >= task["NotifyDate"] else "task_done"
     %>
         <div class="tasks_item" {{!"" if embed else f"onclick=\"window.location.href='/maintenance/unit/{unit}/task/{id}/view'\""}}>
             <div class="tasks_element {{task_state}}">
@@ -50,7 +52,7 @@
             </div>
             <div class="tasks_element date {{task_state}}" style="display:flex; align-items:center; justify-content: right;">
                 <div>
-                    {{task["DueDate"].strftime("%d.%m.%Y")}}
+                    {{"⟳" if recurring else "✓" if completed else "⇥"}}&nbsp;{{task["DueDate"].strftime("%d.%m.%Y")}}
                 </div>
             </div>
         </div>
